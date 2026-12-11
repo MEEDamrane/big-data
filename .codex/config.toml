@@ -1,0 +1,8 @@
+# BEGIN TOKENOPTIPY MCP (managed by TokenOptiPy VS Code)
+[mcp_servers.tokenoptipy]
+command = "C:\\Users\\moham\\Desktop\\TokenOptiPy\\.venv\\Scripts\\python.exe"
+args = ["-m", "tokenoptipy.mcp_server"]
+startup_timeout_sec = 20
+tool_timeout_sec = 120
+env = { TOKENOPTIPY_WORKSPACE_ROOT = "c:\\Users\\moham\\Desktop\\big-data", TOKENOPTIPY_TRACE_FILE = "c:\\Users\\moham\\Desktop\\big-data\\.tokenoptipy\\trace.jsonl", PYTHONUTF8 = "1", PYTHONUNBUFFERED = "1" }
+# END TOKENOPTIPY MCP

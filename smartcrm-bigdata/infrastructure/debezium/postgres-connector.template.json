@@ -1,0 +1,24 @@
+{
+  "name": "smartcrm-postgres-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "smartcrm",
+    "database.dbname": "smartcrm",
+    "topic.prefix": "smartcrm",
+    "plugin.name": "pgoutput",
+    "slot.name": "smartcrm_cdc_slot",
+    "publication.name": "smartcrm_cdc_publication",
+    "publication.autocreate.mode": "filtered",
+    "table.include.list": "crm.customers,crm.orders,crm.payments,crm.reviews,crm.leads,crm.opportunities",
+    "snapshot.mode": "initial",
+    "tombstones.on.delete": "true",
+    "include.schema.changes": "true",
+    "decimal.handling.mode": "string",
+    "heartbeat.interval.ms": "10000",
+    "schema.history.internal.kafka.bootstrap.servers": "kafka:29092",
+    "schema.history.internal.kafka.topic": "_schema_history.smartcrm"
+  }
+}
+

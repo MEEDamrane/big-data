@@ -1,0 +1,218 @@
+name: smartcrm
+
+x-common: &common
+  restart: unless-stopped
+  networks: [smartcrm-net]
+
+services:
+  postgres:
+    <<: *common
+    image: postgres:16.6-alpine
+    container_name: smartcrm-postgres
+    profiles: [core]
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_wal_senders=10", "-c", "max_replication_slots=10"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-smartcrm}
+      POSTGRES_USER: ${POSTGRES_USER:-smartcrm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
+    ports: ["${POSTGRES_HOST_PORT:-55432}:5432"]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  kafka:
+    <<: *common
+    image: apache/kafka:3.9.0
+    container_name: smartcrm-kafka
+    hostname: kafka
+    profiles: [core]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093,EXTERNAL://:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports: ["9092:9092"]
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  kafka-connect:
+    <<: *common
+    image: quay.io/debezium/connect:3.0.8.Final
+    container_name: smartcrm-kafka-connect
+    profiles: [core]
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: ${KAFKA_CONNECT_GROUP_ID:-smartcrm-connect}
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      REST_ADVERTISED_HOST_NAME: kafka-connect
+      ENABLE_DEBEZIUM_SCRIPTING: "false"
+    ports: ["8083:8083"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8083/connector-plugins | grep -q PostgresConnector"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 40s
+
+  kafka-ui:
+    <<: *common
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: smartcrm-kafka-ui
+    profiles: [core]
+    depends_on:
+      kafka: {condition: service_healthy}
+    environment:
+      KAFKA_CLUSTERS_0_NAME: smartcrm-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+    ports: ["8085:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health | grep -q UP"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  minio:
+    <<: *common
+    image: soldevelo/minio:2025.4.22
+    container_name: smartcrm-minio
+    profiles: [core]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-smartcrm_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      MINIO_SCHEME: http
+      MINIO_BROWSER_REDIRECT_URL: http://localhost:9001
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [minio-data:/bitnami/minio/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio-init:
+    image: soldevelo/minio:2025.4.22
+    container_name: smartcrm-minio-init
+    profiles: [core]
+    networks: [smartcrm-net]
+    depends_on:
+      minio: {condition: service_healthy}
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-smartcrm_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >-
+        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" &&
+        mc mb --ignore-existing local/lakehouse &&
+        mc mb --ignore-existing local/mlflow &&
+        mc mb --ignore-existing local/checkpoints
+    restart: "no"
+
+  spark-master:
+    <<: *common
+    build:
+      context: ./infrastructure/spark
+      args:
+        SPARK_VERSION: 3.5.7
+        DELTA_VERSION: 3.3.2
+    image: smartcrm/spark-delta:3.5.7
+    container_name: smartcrm-spark-master
+    profiles: [core]
+    command: ["/opt/spark/sbin/start-master.sh"]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-smartcrm_minio}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
+    ports: ["7077:7077", "8080:8080"]
+    volumes:
+      - ./scripts:/opt/smartcrm/scripts:ro
+      - ./lakehouse:/opt/smartcrm/lakehouse:ro
+      - spark-events:/opt/spark/events
+      - spark-ivy-cache:/tmp/.ivy2
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080 >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+
+  spark-ivy-init:
+    image: smartcrm/spark-delta:3.5.7
+    container_name: smartcrm-spark-ivy-init
+    profiles: [core]
+    user: root
+    networks: [smartcrm-net]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /tmp/.ivy2/cache /tmp/.ivy2/jars && chown -R spark:spark /tmp/.ivy2"]
+    volumes: [spark-ivy-cache:/tmp/.ivy2]
+    restart: "no"
+
+  spark-worker:
+    <<: *common
+    build:
+      context: ./infrastructure/spark
+      args:
+        SPARK_VERSION: 3.5.7
+        DELTA_VERSION: 3.3.2
+    image: smartcrm/spark-delta:3.5.7
+    container_name: smartcrm-spark-worker
+    profiles: [core]
+    depends_on:
+      spark-master: {condition: service_healthy}
+    command: ["/opt/spark/sbin/start-worker.sh", "spark://spark-master:7077"]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-smartcrm_minio}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
+    volumes:
+      - ./scripts:/opt/smartcrm/scripts:ro
+      - ./lakehouse:/opt/smartcrm/lakehouse:ro
+      - spark-events:/opt/spark/events
+      - spark-ivy-cache:/tmp/.ivy2
+
+networks:
+  smartcrm-net:
+    name: smartcrm-net
+
+volumes:
+  postgres-data:
+  kafka-data:
+  minio-data:
+  spark-events:
+  spark-ivy-cache:
+
